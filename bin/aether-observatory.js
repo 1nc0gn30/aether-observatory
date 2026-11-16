@@ -39,13 +39,13 @@ async function cmdStatus(flags) {
       fetchJson(flags.port, '/api/telemetry/live'),
       fetchJson(flags.port, '/api/timeline/snapshots?limit=1')
     ]);
-    if (flags.json) return console.log(JSON.stringify({ health, telemetry: live, recorder: { count: snap.count } }, null, 2));
+    if (flags.json) return console.log(JSON.stringify({ health, telemetry: live, recorder: { count: snap.count ?? (snap.frames ? snap.frames.length : 0) } }, null, 2));
     const t = live;
     console.log(`
   🛰  AETHER-OBSERVATORY — system status (${new Date(t.ts).toLocaleTimeString()})
   ────────────────────────────────────────────────────────────
   Daemon        : ${health.status} @ http://127.0.0.1:${flags.port} (db: ${health.db || 'n/a'})
-  Frames stored : ${snap.count}
+  Frames stored : ${snap.count ?? (snap.frames ? snap.frames.length : 0)}
   Host          : ${t.hostname} — ${t.platform}
   Uptime        : ${fmtUptime(t.uptimeSec)}
   CPU           : ${t.cpu.model}
@@ -102,9 +102,12 @@ export async function main(argv = process.argv.slice(2)) {
   const cmd = argv.find(a => !a.startsWith('-'));
   const flags = {
     json: argv.includes('--json'),
+    status: argv.includes('--status'),
     port: (() => { const i = argv.indexOf('--port'); return i > -1 ? parseInt(argv[i + 1], 10) || 8160 : 8160; })()
   };
-  if (!cmd || cmd === 'help' || argv.includes('--help')) return usage();
+  if (argv.includes('--help') || cmd === 'help') return usage();
+  if (flags.status || (flags.json && !cmd) || (!cmd && argv.length === 0)) return cmdStatus(flags);
+  if (!cmd) return usage();
   switch (cmd) {
     case 'status': return cmdStatus(flags);
     case 'constellation': return cmdConstellation(flags);

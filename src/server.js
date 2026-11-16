@@ -106,7 +106,7 @@ const server = http.createServer(async (req, res) => {
         ts: new Date().toISOString(), uptimeSec: Math.floor(process.uptime())
       });
     }
-    if (p === '/api/telemetry/live') return json(res, 200, await liveFrame());
+    if (p === '/api/telemetry' || p === '/api/telemetry/live') return json(res, 200, await liveFrame());
     if (p === '/api/constellation/nodes') return json(res, 200, { ts: new Date().toISOString(), nodes: await constellationNodes() });
     if (p === '/api/git/pulse') return json(res, 200, { ts: new Date().toISOString(), repos: gitPulse(14) });
     if (p === '/api/timeline/snapshots') {
