@@ -10,13 +10,18 @@
   <meta property="og:type" content="website">
   <meta property="og:title" content="AETHER-OBSERVATORY">
   <meta property="og:description" content="Telemetry of the machine, rendered as starfield and sung as drone. Live process/port constellation, SQLite flight recorder, WebAudio sonification.">
-  <meta property="og:url" content="http://127.0.0.1:8160/">
-  <meta property="og:image" content="http://127.0.0.1:8160/favicon.svg">
-  <meta name="twitter:card" content="summary">
+  <meta property="og:url" content="https://aether-observatory.nullai.tech/">
+  <meta property="og:image" content="https://aether-observatory.nullai.tech/og-banner.svg">
+  <meta property="og:image:alt" content="AETHER-OBSERVATORY Cyber-Physical Telemetry & Sonification Workstation">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:site" content="@1nc0gn30">
   <meta name="twitter:creator" content="@1nc0gn30">
+  <meta name="twitter:title" content="AETHER-OBSERVATORY — Cyber-Physical Telemetry & Sonification Workstation">
+  <meta name="twitter:description" content="Live 3D daemon/port constellation, SQLite flight recorder time machine, and WebAudio harmonic sonification. 100% free and open access.">
+  <meta name="twitter:image" content="https://aether-observatory.nullai.tech/og-banner.svg">
 
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="canonical" href="http://127.0.0.1:8160/">
+  <link rel="canonical" href="https://aether-observatory.nullai.tech/">
   <link rel="license" href="/RAILWAY-ATTRIBUTION.md">
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -32,12 +37,13 @@
     "@context": "https://schema.org",
     "@graph": [
       {
-        "@type": "WebApplication",
+        "@type": ["WebApplication", "SoftwareApplication"],
         "name": "AETHER-OBSERVATORY",
-        "url": "http://127.0.0.1:8160/",
+        "url": "https://aether-observatory.nullai.tech/",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux",
-        "author": { "@type": "Person", "name": "Neal Frazier", "sameAs": "https://x.com/1nc0gn30" },
+        "creator": { "@type": "Person", "name": "Neal Frazier", "url": "https://nealfrazier.tech", "sameAs": ["https://github.com/1nc0gn30", "https://x.com/1nc0gn30"] },
+        "publisher": { "@type": "Organization", "name": "Neal Frazier Tech • NullAI Platform", "url": "https://nullai.tech" },
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "description": "Sovereign cyber-physical telemetry, 3D process/port constellation, flight-recorder time machine and WebAudio acoustic sonification workstation.",
         "featureList": "Live CPU/thermal/RAM telemetry; 3D daemon & port constellation with vector/braille/Bayer render modes; SQLite snapshot time machine with T1/T2 diff; WebAudio harmonic sonification with FFT waterfall"
@@ -122,8 +128,11 @@
       Telemetry cadence: 10s persists to <span class="num">data/aether-flight.db</span> · stream over SSE · CLI:
       <span class="num">aether-observatory status|constellation|snapshot|serve</span>.
     </p>
-    <a class="coffee-link" href="https://buymeacoffee.com/1nc0gn30" target="_blank" rel="noopener">
-      ☕ Buy Me a Coffee — optional, never guarded
+    <a class="coffee-link" href="https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X" target="_blank" rel="noopener noreferrer">
+      ☕ Buy Us a Coffee — optional, never guarded
+    </a>
+    <a class="coffee-link" href="solana:GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK" title="Solana Tip: GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK">
+      ◎ Solana Tip (GG2eQbVh…dXoK)
     </a>
   </aside>
 
@@ -225,7 +234,7 @@
         <div class="knob-rack">
           <div class="knob"><div class="dial" data-knob="pitch" tabindex="0" role="slider" aria-label="Pitch — follows CPU load" aria-valuemin="0" aria-valuemax="100" aria-valuenow="38"><svg viewBox="0 0 84 84" aria-hidden="true"></svg></div><div class="k-label">Pitch ↥ CPU</div><div class="k-value num" id="kv-pitch">38</div></div>
           <div class="knob"><div class="dial" data-knob="harm" tabindex="0" role="slider" aria-label="Harmonic entry — follows memory pressure" aria-valuemin="0" aria-valuemax="100" aria-valuenow="26"><svg viewBox="0 0 84 84" aria-hidden="true"></svg></div><div class="k-label">Harms ↥ MEM</div><div class="k-value num" id="kv-harm">26</div></div>
-          <div class="knob"><div class="dial" data-knob="bright" tabindex="0" role="slider" aria-label="Filter brightness — follows peak core temp"aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><svg viewBox="0 0 84 84" aria-hidden="true"></svg></div><div class="k-label">Bright ↥ TEMP</div><div class="k-value num" id="kv-bright">50</div></div>
+          <div class="knob"><div class="dial" data-knob="bright" tabindex="0" role="slider" aria-label="Filter brightness — follows peak core temp" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><svg viewBox="0 0 84 84" aria-hidden="true"></svg></div><div class="k-label">Bright ↥ TEMP</div><div class="k-value num" id="kv-bright">50</div></div>
           <div class="knob"><div class="dial" data-knob="drift" tabindex="0" role="slider" aria-label="LFO drift rate — follows active sockets" aria-valuemin="0" aria-valuemax="100" aria-valuenow="30"><svg viewBox="0 0 84 84" aria-hidden="true"></svg></div><div class="k-label">Drift ↥ SOCK</div><div class="k-value num" id="kv-drift">30</div></div>
         </div>
         <canvas id="fft-waterfall" aria-label="FFT waterfall spectrogram" style="margin-top:var(--sp-4)"></canvas>
@@ -266,7 +275,8 @@
       <span>AETHER-OBSERVATORY v1.0.0 · Neal Frazier Tech · <a href="https://x.com/1nc0gn30" rel="noopener">@1nc0gn30</a> · NullAI Platform</span>
       <span style="flex:1"></span>
       <span id="foot-port" class="num">http://127.0.0.1:8160</span>
-      <a href="https://buymeacoffee.com/1nc0gn30" target="_blank" rel="noopener">☕ buy me a coffee</a>
+      <a href="https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X" target="_blank" rel="noopener noreferrer">☕ Buy Us a Coffee</a>
+      <a href="solana:GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK" title="Solana Tip: GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK">◎ Solana Tip</a>
       <span id="git-dirty-note" class="dirty-note" style="display:none;margin:0"></span>
     </footer>
   </div>
