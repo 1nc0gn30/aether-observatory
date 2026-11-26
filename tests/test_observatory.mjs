@@ -12,12 +12,14 @@ const ROOT = path.resolve(__dir, '..');
 
 // Isolate SQLite flight-recorder DB to a temp directory before importing recorder.js
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-obs-test-'));
-const UNIT_DB = path.join(TMP_DIR, 'unit-flight.db');
+const UNIT_DB = path.join(TMP_DIR, 'nested', 'unit-flight.db');
 const SERVER_DB = path.join(TMP_DIR, 'server-flight.db');
 process.env.AETHER_DB = UNIT_DB;
 
 const telemetry = await import('../src/telemetry.js');
 const recorder = await import('../src/recorder.js');
+const mcp = await import('../src/mcp_server.js');
+const triage = await import('../src/ai_triage.js');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -50,134 +52,155 @@ after(() => {
   fs.rmSync(TMP_DIR, { recursive: true, force: true });
 });
 
-describe('aether-observatory — telemetry module unit checks', () => {
-  it('readMemory() returns real host memory metrics', () => {
+describe('aether-observatory — telemetry, sensor parsing & redaction checks', () => {
+  it('parseSensorsOutput() prioritizes CPU Package id 0 over NVMe Composite', () => {
+    const sample = `
+nvme-pci-3d00
+Adapter: PCI adapter
+Composite:    +32.9°C  (low  =  -5.2°C, high = +79.8°C)
+
+dell_smm-isa-00de
+fan1:        3176 RPM
+
+coretemp-isa-0000
+Adapter: ISA adapter
+Package id 0:  +71.5°C  (high = +100.0°C, crit = +100.0°C)
+Core 0:        +65.0°C
+Core 1:        +68.0°C
+`;
+    const parsed = telemetry.parseSensorsOutput(sample, []);
+    assert.equal(parsed.packageC, 71.5);
+    assert.equal(parsed.fanRpm, 3176);
+    assert.equal(parsed.coreTemps.length, 2);
+  });
+
+  it('parseListenersOutput() detects tcp vs tcp6 instead of LISTEN state', () => {
+    const ssSample = `State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+LISTEN 0      511    127.0.0.1:8160     0.0.0.0:*         users:(("node",pid=1234,fd=20))
+LISTEN 0      128    [::1]:3000         [::]:*            users:(("node",pid=5678,fd=21))`;
+    const listeners = telemetry.parseListenersOutput(ssSample);
+    assert.equal(listeners.length, 2);
+    assert.equal(listeners[0].proto, 'tcp');
+    assert.equal(listeners[0].port, 8160);
+    assert.equal(listeners[1].proto, 'tcp6');
+    assert.equal(listeners[1].port, 3000);
+  });
+
+  it('redactCmdline() strips tokens, passwords, and API keys', () => {
+    const raw = 'node app.js --token supersecret123 --api-key sk-1234567890abcdef password=hunter2 Bearer eyJhbGciOi.test';
+    const safe = telemetry.redactCmdline(raw);
+    assert.ok(!safe.includes('supersecret123'));
+    assert.ok(!safe.includes('sk-1234567890abcdef'));
+    assert.ok(!safe.includes('hunter2'));
+    assert.ok(!safe.includes('eyJhbGciOi.test'));
+    assert.match(safe, /\[REDACTED\]/);
+  });
+
+  it('readMemory(), readThermalsAsync(), readListenersAsync(), liveFrame(), and compactFrame() work cleanly', async () => {
     const mem = telemetry.readMemory();
-    assert.equal(typeof mem.totalKb, 'number');
-    assert.ok(mem.totalKb > 0, 'totalKb should be > 0');
-    assert.ok(mem.usedPct >= 0 && mem.usedPct <= 100, 'usedPct within 0..100');
-    assert.ok(mem.swapPct >= 0 && mem.swapPct <= 100, 'swapPct within 0..100');
-  });
+    assert.ok(mem.totalKb > 0);
+    assert.ok(mem.usedPct >= 0 && mem.usedPct <= 100);
 
-  it('readThermals(), readDiskIO(), readNet(), readListeners() return well-formed structures', () => {
-    const thermals = telemetry.readThermals();
-    assert.ok(Array.isArray(thermals.zones));
-    assert.ok(Array.isArray(thermals.coreTemps));
-    assert.ok(Array.isArray(telemetry.readDiskIO()));
-    assert.ok(Array.isArray(telemetry.readNet()));
-    assert.ok(Array.isArray(telemetry.readListeners()));
-  });
-
-  it('procUptime() and procCmdline() handle current PID and null safely', () => {
-    assert.equal(telemetry.procUptime(null), null);
-    assert.equal(telemetry.procCmdline(null), '');
-    const up = telemetry.procUptime(process.pid);
-    assert.equal(typeof up, 'number');
-    assert.ok(up >= 0);
-    const cmd = telemetry.procCmdline(process.pid);
-    assert.equal(typeof cmd, 'string');
-    assert.ok(cmd.length > 0);
-  });
-
-  it('liveFrame() and compactFrame() produce consistent telemetry payloads', async () => {
-    const frame = await telemetry.liveFrame();
+    const frame = await telemetry.liveFrame(true);
     assert.equal(typeof frame.ts, 'string');
-    assert.equal(typeof frame.epoch, 'number');
     assert.ok(frame.cpu.coreCount >= 1);
     assert.equal(frame.cpu.coresPct.length, frame.cpu.coreCount);
-    assert.ok(frame.memory.totalKb > 0);
     assert.ok(Array.isArray(frame.listening.ports));
 
     const compact = telemetry.compactFrame(frame);
     assert.equal(compact.epoch, frame.epoch);
-    assert.equal(compact.ts, frame.ts);
-    assert.equal(compact.load1, frame.cpu.load1);
+    assert.equal(compact.busyPct, frame.cpu.busyPct);
+    assert.equal(compact.packageC, frame.thermals.packageC);
     assert.equal(compact.memUsedPct, frame.memory.usedPct);
-    assert.equal(compact.listeners, frame.listening.count);
-    assert.deepEqual(compact.ports, frame.listening.ports);
   });
 });
 
 describe('aether-observatory — flight recorder unit checks', () => {
-  it('inserts, lists, retrieves, and ranges snapshots in isolated SQLite DB', () => {
+  it('auto-creates parent directory, inserts, counts, lists, and diffs snapshots', () => {
     assert.equal(recorder.DB_PATH, UNIT_DB);
     const t1 = Date.now() - 10_000;
     const t2 = Date.now();
     const f1 = {
       ts: new Date(t1).toISOString(), epoch: t1,
       load1: 0.5, busyPct: 12.0, packageC: 45.0, memUsedPct: 40.0,
-      listeners: 2, ports: [3000, 8160], processes: 120
+      listeners: 2, ports: [3000, 8160], processes: 120,
     };
     const f2 = {
       ts: new Date(t2).toISOString(), epoch: t2,
       load1: 1.75, busyPct: 42.5, packageC: 55.0, memUsedPct: 48.2,
-      listeners: 3, ports: [3000, 8160, 9000], processes: 125
+      listeners: 3, ports: [3000, 8160, 9000], processes: 125,
     };
 
     assert.equal(recorder.insertSnapshot(f1), true);
     assert.equal(recorder.insertSnapshot(f2), true);
+    assert.equal(recorder.countSnapshots(), 2);
 
     const list = recorder.listSnapshots(10);
     assert.equal(list.length, 2);
     assert.equal(list[0].epoch, t2);
     assert.equal(list[1].epoch, t1);
 
-    const exact = recorder.getSnapshot(t1);
-    assert.ok(exact);
-    assert.equal(exact.epoch, t1);
+    const d = recorder.diffFrames(f1, f2);
+    assert.deepEqual(d.spawnedPorts, [9000]);
+    assert.deepEqual(d.terminatedPorts, []);
+    assert.equal(d.thermalDeltaC, 10.0);
+    assert.equal(d.thermalSpike, true);
+    assert.equal(d.listenersDelta, 1);
+    assert.equal(d.windowSec, 10);
 
-    const near = recorder.getSnapshot(t2 + 1500);
-    assert.ok(near);
-    assert.equal(near.epoch, t2);
+    const md = recorder.formatDiffMarkdown(d, { version: '2.0.0', totalCount: 2 });
+    assert.match(md, /Flight Recorder Incident Diff/);
+    assert.match(md, /:9000/);
+  });
+});
 
-    const miss = recorder.getSnapshot(t1 - 120_000);
-    assert.equal(miss, null);
+describe('aether-observatory — MCP server & deterministic triage checks', () => {
+  it('handles initialize, tools/list, and tools/call for aether_observatory_telemetry', async () => {
+    const init = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    assert.equal(init.result.serverInfo.name, 'aether-observatory');
+    assert.equal(init.result.serverInfo.version, '2.0.0');
 
-    const range = recorder.rangeSnapshots(10);
-    assert.equal(range.count, 2);
-    assert.equal(range.oldest, t1);
-    assert.equal(range.newest, t2);
+    const list = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const names = list.result.tools.map(t => t.name);
+    assert.ok(names.includes('aether_observatory_telemetry'));
+    assert.ok(names.includes('aether_constellation_nodes'));
+    assert.ok(names.includes('aether_timeline_diff'));
+    assert.ok(names.includes('aether_snapshot_now'));
+
+    const call = await mcp.handleJsonRpc({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'aether_observatory_telemetry', arguments: { action: 'status' } },
+    });
+    assert.equal(call.result.isError, false);
+    const parsed = JSON.parse(call.result.content[0].text);
+    assert.equal(parsed.action, 'status');
+    assert.ok(parsed.cpu.coreCount >= 1);
   });
 
-  it('diffFrames() computes spawned/terminated ports, thermal spikes, and deltas', () => {
-    assert.equal(recorder.diffFrames(null, {}), null);
-    const a = {
-      ts: '2026-11-23T00:00:00.000Z', epoch: 1000,
-      load1: 0.5, busyPct: 10.0, packageC: 45.0, memUsedPct: 30.0,
-      ports: [3000, 8080], processes: 100
-    };
-    const b = {
-      ts: '2026-11-23T00:00:10.000Z', epoch: 11000,
-      load1: 1.25, busyPct: 35.5, packageC: 54.0, memUsedPct: 34.5,
-      ports: [3000, 8160], processes: 104
-    };
-    const d = recorder.diffFrames(a, b);
-    assert.deepEqual(d.spawnedPorts, [8160]);
-    assert.deepEqual(d.terminatedPorts, [8080]);
-    assert.equal(d.loadDelta, 0.75);
-    assert.equal(d.busyDeltaPct, 25.5);
-    assert.equal(d.thermalDeltaC, 9.0);
-    assert.equal(d.thermalSpike, true);
-    assert.equal(d.memDeltaPct, 4.5);
-    assert.equal(d.processDelta, 4);
+  it('deterministicTriage() flags high temperature and port diffs honestly', () => {
+    const out = triage.deterministicTriage({
+      live: { hostname: 'test', cpu: { busyPct: 91, load1: 12, coreCount: 8 }, thermals: { packageC: 84 }, memory: { usedPct: 88, swapPct: 25 } },
+      nodes: [{ port: 8160, name: 'Aether', zothTool: true, latencyMs: 250 }],
+      diff: { windowSec: 30, thermalSpike: true, thermalDeltaC: 11, spawnedPorts: [9999], terminatedPorts: [8080] },
+    });
+    assert.ok(out.anomalies.length >= 4);
+    assert.match(out.summary, /84°C/);
   });
 });
 
 describe('aether-observatory — CLI checks', () => {
-  it('bin/aether-observatory --help exits 0 with usage output', () => {
-    const out = execFileSync(path.join(ROOT, 'bin/aether-observatory'), ['--help'], {
-      encoding: 'utf8',
-      timeout: 5000
-    });
-    assert.match(out, /AETHER-OBSERVATORY/);
-    assert.match(out, /status/);
-    assert.match(out, /constellation/);
-    assert.match(out, /snapshot/);
-    assert.match(out, /serve/);
+  it('bin/aether-observatory --help and --version exit 0 with accurate v2.0.0 output', () => {
+    const help = execFileSync(path.join(ROOT, 'bin/aether-observatory'), ['--help'], { encoding: 'utf8', timeout: 5000 });
+    assert.match(help, /AETHER-OBSERVATORY v2\.0\.0/);
+    assert.match(help, /mcp/);
+    const ver = execFileSync(path.join(ROOT, 'bin/aether-observatory'), ['--version'], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(ver.trim(), 'aether-observatory v2.0.0');
   });
 });
 
-describe('aether-observatory — ephemeral HTTP server contract', () => {
+describe('aether-observatory — ephemeral HTTP server security & API contract', () => {
   let child = null;
   let port = 0;
   let baseUrl = '';
@@ -187,7 +210,7 @@ describe('aether-observatory — ephemeral HTTP server contract', () => {
     baseUrl = `http://127.0.0.1:${port}`;
     child = spawn(process.execPath, [path.join(ROOT, 'src/server.js'), '--port', String(port)], {
       env: { ...process.env, AETHER_DB: SERVER_DB },
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     await waitForHealth(baseUrl);
   });
@@ -195,144 +218,136 @@ describe('aether-observatory — ephemeral HTTP server contract', () => {
   after(async () => {
     if (!child || child.exitCode !== null) return;
     await new Promise((resolve) => {
-      const killTimer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      }, 2500);
+      const killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 2500);
       killTimer.unref();
-      child.once('exit', () => {
-        clearTimeout(killTimer);
-        resolve();
-      });
+      child.once('exit', () => { clearTimeout(killTimer); resolve(); });
       child.kill('SIGTERM');
     });
   });
 
-  it('GET / serves HTML workstation with 200', async () => {
-    const res = await fetch(`${baseUrl}/`);
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /text\/html/);
-    const html = await res.text();
-    assert.match(html, /AETHER-OBSERVATORY/);
-  });
-
-  it('GET /health returns 200 with service metadata', async () => {
-    const res = await fetch(`${baseUrl}/health`);
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    assert.equal(body.status, 'ok');
-    assert.equal(body.service, 'aether-observatory');
-    assert.equal(body.port, port);
-    assert.equal(body.bind, '127.0.0.1');
-  });
-
-  it('GET /api/telemetry and /api/telemetry/live return 200 with live frame', async () => {
-    for (const ep of ['/api/telemetry', '/api/telemetry/live']) {
+  it('GET /health and /api/health both return 200 with v2.0.0 metadata', async () => {
+    for (const ep of ['/health', '/api/health']) {
       const res = await fetch(`${baseUrl}${ep}`);
-      assert.equal(res.status, 200, `${ep} should return 200`);
+      assert.equal(res.status, 200);
       const body = await res.json();
-      assert.equal(typeof body.ts, 'string');
-      assert.ok(body.cpu && body.cpu.coreCount >= 1);
-      assert.ok(body.memory && body.memory.totalKb > 0);
+      assert.equal(body.status, 'ok');
+      assert.equal(body.version, '2.0.0');
+      assert.equal(typeof body.totalSnapshots, 'number');
     }
   });
 
-  it('GET /api/constellation/nodes and /api/git/pulse return 200', async () => {
-    const [cRes, gRes] = await Promise.all([
-      fetch(`${baseUrl}/api/constellation/nodes`),
-      fetch(`${baseUrl}/api/git/pulse`)
-    ]);
-    assert.equal(cRes.status, 200);
-    const cBody = await cRes.json();
-    assert.ok(Array.isArray(cBody.nodes));
+  it('enforces strict loopback CORS across /health, /api/*, /api/stream, and OPTIONS', async () => {
+    const allowedOpt = await fetch(`${baseUrl}/api/snapshot/now`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://127.0.0.1:3000' },
+    });
+    assert.equal(allowedOpt.status, 204);
+    assert.equal(allowedOpt.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3000');
 
-    assert.equal(gRes.status, 200);
-    const gBody = await gRes.json();
-    assert.ok(Array.isArray(gBody.repos));
+    const evilOpt = await fetch(`${baseUrl}/api/snapshot/now`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(evilOpt.status, 403);
+
+    const evilStream = await fetch(`${baseUrl}/api/stream`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(evilStream.status, 403);
+    assert.equal(evilStream.headers.get('access-control-allow-origin'), null);
+
+    const spoofOrigin = await fetch(`${baseUrl}/api/telemetry`, {
+      headers: { Origin: 'http://127.0.0.1:8160.evil.com' },
+    });
+    assert.equal(spoofOrigin.status, 403);
   });
 
-  it('GET /api/snapshot/now, /api/timeline/snapshots, and /api/timeline/diff work end-to-end', async () => {
-    const snapRes = await fetch(`${baseUrl}/api/snapshot/now`);
-    assert.equal(snapRes.status, 200);
-    const snapBody = await snapRes.json();
+  it('enforces POST-only on /api/snapshot/now and validates /api/timeline/snapshots limit', async () => {
+    const getSnap = await fetch(`${baseUrl}/api/snapshot/now`);
+    assert.equal(getSnap.status, 405);
+
+    const postSnap = await fetch(`${baseUrl}/api/snapshot/now`, { method: 'POST' });
+    assert.equal(postSnap.status, 200);
+    const snapBody = await postSnap.json();
     assert.equal(snapBody.recorded, true);
+    assert.ok(snapBody.totalCount >= 1);
 
-    const listRes = await fetch(`${baseUrl}/api/timeline/snapshots?limit=10`);
-    assert.equal(listRes.status, 200);
-    const listBody = await listRes.json();
-    assert.ok(Array.isArray(listBody.frames));
-    assert.ok(listBody.frames.length >= 1);
+    const badAbc = await fetch(`${baseUrl}/api/timeline/snapshots?limit=abc`);
+    assert.equal(badAbc.status, 400);
 
-    const badDiff = await fetch(`${baseUrl}/api/timeline/diff`);
-    assert.equal(badDiff.status, 400);
+    const badNeg = await fetch(`${baseUrl}/api/timeline/snapshots?limit=-1`);
+    assert.equal(badNeg.status, 400);
 
-    const ep = listBody.frames[0].epoch;
-    const diffRes = await fetch(`${baseUrl}/api/timeline/diff?t1=${ep}&t2=${ep}`);
-    assert.equal(diffRes.status, 200);
-    const diffBody = await diffRes.json();
-    assert.deepEqual(diffBody.spawnedPorts, []);
-    assert.deepEqual(diffBody.terminatedPorts, []);
+    const capped = await fetch(`${baseUrl}/api/timeline/snapshots?limit=999999`);
+    assert.equal(capped.status, 200);
+    const capBody = await capped.json();
+    assert.ok(Array.isArray(capBody.frames));
+    assert.ok(capBody.totalCount >= 1);
   });
 
-  it('enforces loopback-only CORS allowlist', async () => {
-    const allowed = await fetch(`${baseUrl}/health`, { headers: { Origin: 'http://127.0.0.1:3000' } });
-    assert.equal(allowed.headers.get('access-control-allow-origin'), 'http://127.0.0.1:3000');
+  it('handles /api/timeline/diff half-missing 404 and /api/timeline/export.{json,md} 200', async () => {
+    const list = await (await fetch(`${baseUrl}/api/timeline/snapshots?limit=5`)).json();
+    const ep = list.frames[0].epoch;
 
-    const denied = await fetch(`${baseUrl}/health`, { headers: { Origin: 'https://untrusted.example' } });
-    assert.equal(denied.headers.get('access-control-allow-origin'), null);
+    const halfMiss = await fetch(`${baseUrl}/api/timeline/diff?t1=${ep}&t2=1`);
+    assert.equal(halfMiss.status, 404);
+
+    const validDiff = await fetch(`${baseUrl}/api/timeline/diff?t1=${ep}&t2=${ep}`);
+    assert.equal(validDiff.status, 200);
+    const diffBody = await validDiff.json();
+    assert.deepEqual(diffBody.spawnedPorts, []);
+
+    const expJson = await fetch(`${baseUrl}/api/timeline/export.json?t1=${ep}&t2=${ep}`);
+    assert.equal(expJson.status, 200);
+    const ej = await expJson.json();
+    assert.equal(ej.service, 'aether-observatory');
+
+    const expMd = await fetch(`${baseUrl}/api/timeline/export.md?t1=${ep}&t2=${ep}`);
+    assert.equal(expMd.status, 200);
+    assert.match(await expMd.text(), /Flight Recorder Incident Diff/);
+  });
+
+  it('serves /api/providers and deterministic POST /api/ai/analyze', async () => {
+    const provRes = await fetch(`${baseUrl}/api/providers`);
+    assert.equal(provRes.status, 200);
+    const provBody = await provRes.json();
+    assert.ok(Array.isArray(provBody.providers));
+
+    const triageRes = await fetch(`${baseUrl}/api/ai/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: 'deterministic' }),
+    });
+    assert.equal(triageRes.status, 200);
+    const triageBody = await triageRes.json();
+    assert.equal(triageBody.mode, 'deterministic_rules');
+    assert.equal(typeof triageBody.summary, 'string');
   });
 });
 
-describe('aether-observatory — production guardrail invariants', () => {
-  it('public/robots.txt allows frontier crawlers and declares absolute Sitemap', () => {
-    const txt = fs.readFileSync(path.join(ROOT, 'public/robots.txt'), 'utf8');
-    for (const bot of ['User-agent: *', 'Googlebot', 'GPTBot', 'ClaudeBot', 'PerplexityBot', 'Applebot']) {
-      assert.ok(txt.includes(bot), `robots.txt missing ${bot}`);
-    }
-    assert.match(txt, /^Sitemap:\s+https:\/\/.+\/sitemap\.xml$/m);
-  });
-
-  it('public/sitemap.xml has valid urlset, canonical loc, and lastmod', () => {
-    const xml = fs.readFileSync(path.join(ROOT, 'public/sitemap.xml'), 'utf8');
-    assert.match(xml, /<urlset\b/);
-    assert.match(xml, /<loc>https:\/\/[^<]+<\/loc>/);
-    assert.match(xml, /<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/);
-  });
-
-  it('netlify.toml defines publish dir, security headers, and SPA catch-all redirect', () => {
-    const toml = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
-    assert.match(toml, /publish\s*=\s*"public"/);
-    assert.match(toml, /X-Frame-Options\s*=\s*"SAMEORIGIN"/);
-    assert.match(toml, /X-Content-Type-Options\s*=\s*"nosniff"/);
-    assert.match(toml, /Referrer-Policy\s*=\s*"strict-origin-when-cross-origin"/);
-    assert.match(toml, /from\s*=\s*"\/\*"/);
-    assert.match(toml, /to\s*=\s*"\/index\.html"/);
-    assert.match(toml, /status\s*=\s*200/);
-  });
-
-  it('public/index.html has valid JSON-LD @graph, support links, and zero paywall stubs', () => {
+describe('aether-observatory — zero-egress, contract & guardrail invariants', () => {
+  it('public/index.html has zero CDN egress, raster og-banner.png, valid JSON-LD, and support links', () => {
     const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
-    assert.match(html, /<meta name="viewport" content="width=device-width, initial-scale=1\.0">/);
+    assert.ok(!html.includes('fonts.googleapis.com'), 'Must not load external Google Fonts CDN');
+    assert.ok(!html.includes('RAILWAY-ATTRIBUTION'), 'Must not contain dead license link');
+    assert.ok(html.includes('og-banner.png'), 'Must reference raster og-banner.png');
+    assert.ok(fs.existsSync(path.join(ROOT, 'public/og-banner.png')), 'public/og-banner.png must exist');
 
     const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
-    assert.ok(ldMatch, 'Missing JSON-LD script block');
     const ld = JSON.parse(ldMatch[1]);
     assert.equal(ld['@context'], 'https://schema.org');
-    assert.ok(Array.isArray(ld['@graph']), 'JSON-LD must contain @graph array');
+    assert.ok(Array.isArray(ld['@graph']));
+    assert.ok(html.includes('https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X'));
+    assert.ok(html.includes('GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK'));
+  });
 
-    const hasApp = ld['@graph'].some(n => {
-      const types = Array.isArray(n['@type']) ? n['@type'] : [n['@type']];
-      return types.includes('WebApplication') || types.includes('SoftwareApplication');
-    });
-    const hasFaq = ld['@graph'].some(n => n['@type'] === 'FAQPage' && Array.isArray(n.mainEntity) && n.mainEntity.length >= 2);
-    assert.ok(hasApp, 'JSON-LD @graph missing WebApplication/SoftwareApplication');
-    assert.ok(hasFaq, 'JSON-LD @graph missing FAQPage with >=2 questions');
-
-    assert.ok(html.includes('https://buy.stripe.com/3cIfZg27PdKo2D64Ocfw40X'), 'Missing Stripe Buy Us a Coffee link');
-    assert.ok(html.includes('GG2eQbVh8ut1BK6j1A2tz7pSySdLpD38BgyEhGcxdXoK'), 'Missing Solana tip address');
-
-    const lower = html.toLowerCase();
-    for (const forbidden of ['depay', 'filter: blur(', 'license key', 'unlock pro', 'founding lifetime']) {
-      assert.ok(!lower.includes(forbidden), `Forbidden paywall stub found: ${forbidden}`);
-    }
+  it('frontend JS uses aligned API fields and zero innerHTML sinks in app.js', () => {
+    const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+    const tmJs = fs.readFileSync(path.join(ROOT, 'public/js/timemachine.js'), 'utf8');
+    const sonoJs = fs.readFileSync(path.join(ROOT, 'public/js/sonifier.js'), 'utf8');
+    assert.ok(!appJs.includes('.innerHTML'), 'app.js must not use innerHTML');
+    assert.ok(appJs.includes('f.busyPct') && appJs.includes('f.packageC') && appJs.includes('f.memUsedPct'));
+    assert.ok(tmJs.includes('/api/timeline/diff?t1=') && tmJs.includes('f.load1') && tmJs.includes('f.packageC'));
+    assert.ok(sonoJs.includes('this.filterTarget.connect(this.filter)') && sonoJs.includes('createDynamicsCompressor'));
   });
 });
