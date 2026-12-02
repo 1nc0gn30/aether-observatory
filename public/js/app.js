@@ -5,6 +5,7 @@ import './intro.js';
 import { Constellation } from './constellation.js';
 import { RotaryKnob, Sonifier } from './sonifier.js';
 import { TimeMachine } from './timemachine.js';
+import { decodeObservatoryParams, encodeObservatoryParams } from './deeplink.js';
 
 // ---------- embed mode ----------
 const urlParams = new URLSearchParams(location.search);
@@ -101,8 +102,12 @@ function fmtUptime(s) {
   return (d ? `${d}d ` : '') + (h ? `${h}h ` : '') + `${m}m`;
 }
 
+let lastInspectedPort = null;
+let pendingNodePort = null;
+
 function showInspector(node) {
   if (!node) { closeDrawer(nodeDrawer); return; }
+  lastInspectedPort = node.port ?? null;
   inspector.name.textContent = node.name;
   const zothLabel = node.zothTool ? `Yes · ${node.category || 'Zoth Tool'}` : 'System daemon';
   const facts = [
@@ -133,6 +138,40 @@ modeBtns.forEach(b => b.addEventListener('click', () => {
   modeBtns.forEach(x => x.setAttribute('aria-pressed', String(x === b)));
   constellation.setMode(b.dataset.mode);
 }));
+
+// ---------- shareable view deep-links (?mode=&theme=&node=) ----------
+{
+  const shared = decodeObservatoryParams(location.search);
+  if (shared) {
+    if (shared.mode) {
+      const btn = document.querySelector(`.mode-rack button[data-mode="${shared.mode}"]`);
+      if (btn) btn.click();
+    }
+    if (shared.node != null) pendingNodePort = shared.node;
+  }
+}
+
+async function copyObservatoryLink() {
+  const qs = encodeObservatoryParams({
+    mode: constellation?.mode || 'vector',
+    theme: root.dataset.theme === 'light' ? 'light' : 'dark',
+    node: lastInspectedPort,
+  });
+  const url = `${location.origin}${location.pathname}?${qs}`;
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch {}
+    ta.remove();
+  }
+  const hint = document.getElementById('viewport-hint');
+  if (hint) hint.textContent = '🔗 observatory share link copied to clipboard';
+}
+document.getElementById('copy-observatory-link')?.addEventListener('click', copyObservatoryLink);
 
 // ---------- odometers ----------
 function renderOdometer(el, value, unitLabel) {
@@ -341,6 +380,10 @@ async function pollNodes() {
   if (!data) return;
   constellation.setNodes((data.nodes || []).map(n => ({ ...n, category: n.category || 'System' })));
   window.__nodeCount = constellation.nodes.length;
+  if (pendingNodePort != null) {
+    const target = constellation.nodes.find((n) => n.port === pendingNodePort);
+    if (target) { pendingNodePort = null; showInspector(target); }
+  }
 }
 setInterval(pollNodes, 8000);
 pollNodes();

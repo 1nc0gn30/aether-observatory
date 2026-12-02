@@ -20,6 +20,7 @@ const telemetry = await import('../src/telemetry.js');
 const recorder = await import('../src/recorder.js');
 const mcp = await import('../src/mcp_server.js');
 const triage = await import('../src/ai_triage.js');
+const deeplink = await import('../public/js/deeplink.js');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -322,6 +323,51 @@ describe('aether-observatory — ephemeral HTTP server security & API contract',
     const triageBody = await triageRes.json();
     assert.equal(triageBody.mode, 'deterministic_rules');
     assert.equal(typeof triageBody.summary, 'string');
+  });
+});
+
+describe('aether-observatory — shareable view deep-links (?mode=&theme=&node=)', () => {
+  it('encodeObservatoryParams() produces stable query strings with validated ranges', () => {
+    const qs = deeplink.encodeObservatoryParams({ mode: 'braille', theme: 'light', node: 8160 });
+    assert.ok(qs.includes('mode=braille'));
+    assert.ok(qs.includes('theme=light'));
+    assert.ok(qs.includes('node=8160'));
+
+    // Node omitted when absent; unknown mode/theme/port fall back to defaults
+    assert.equal(deeplink.encodeObservatoryParams({}), 'mode=vector&theme=dark');
+    const clamped = deeplink.decodeObservatoryParams(
+      deeplink.encodeObservatoryParams({ mode: 'hologram', theme: 'neon', node: 99999 })
+    );
+    assert.deepEqual(clamped, { mode: 'vector', theme: 'dark' });
+  });
+
+  it('decodeObservatoryParams() round-trips state and rejects unknown params', () => {
+    const state = { mode: 'dither', theme: 'light', node: 3000 };
+    const roundTrip = deeplink.decodeObservatoryParams('?' + deeplink.encodeObservatoryParams(state));
+    assert.deepEqual(roundTrip, state);
+
+    // Case-insensitive modes; missing/invalid ports dropped; unknown queries yield null
+    assert.deepEqual(deeplink.decodeObservatoryParams('?mode=BRAILLE&theme=DARK'), { mode: 'braille', theme: 'dark' });
+    assert.deepEqual(deeplink.decodeObservatoryParams('?mode=bogus'), {});
+    assert.deepEqual(deeplink.decodeObservatoryParams('?node=abc'), {});
+    assert.equal(deeplink.decodeObservatoryParams('?foo=1'), null);
+    assert.equal(deeplink.decodeObservatoryParams(''), null);
+  });
+
+  it('wires Copy Observatory Share Link button and restore logic without new sinks', () => {
+    const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+    assert.ok(html.includes('id="copy-observatory-link"'), 'HTML must include SHARE VIEW button');
+
+    const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+    assert.ok(appJs.includes('./deeplink.js'), 'app.js must import the deeplink module');
+    assert.ok(appJs.includes('copyObservatoryLink'), 'app.js must define copyObservatoryLink');
+    assert.ok(appJs.includes('pendingNodePort'), 'app.js must restore a shared node selection');
+    assert.ok(!appJs.includes('.innerHTML'), 'app.js must stay innerHTML-free');
+
+    const dlJs = fs.readFileSync(path.join(ROOT, 'public/js/deeplink.js'), 'utf8');
+    assert.ok(!dlJs.includes('innerHTML'), 'deeplink.js must not use innerHTML');
+    assert.ok(!dlJs.includes('document.'), 'deeplink.js must stay DOM-free for Node tests');
+    assert.ok(!dlJs.includes('window.'), 'deeplink.js must stay window-free for Node tests');
   });
 });
 
